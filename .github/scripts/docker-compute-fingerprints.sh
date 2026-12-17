@@ -64,6 +64,31 @@ get_existing_version() {
 		jq -r '.Labels["org.opencontainers.image.version"] // empty' || true
 }
 
+# Docker Hub's API doesn't count towards the pull rate limit, unlike registry manifest requests
+hub_tag() {
+	local repo="$1"
+	[[ "${repo}" == */* ]] || repo="library/${repo}"
+	curl -fsS "https://hub.docker.com/v2/namespaces/${repo%%/*}/repositories/${repo#*/}/tags/$2"
+}
+
+get_published_platforms() {
+	hub_tag dunglas/frankenphp "$1" 2>/dev/null | jq -c '
+		[.images[]? | select(.os == "linux")
+		| "linux/\(.architecture)" + (if .architecture == "arm" and (.variant // "") != "" then "/\(.variant)" else "" end)]
+		| unique
+	' || echo '[]'
+}
+
+# Docker Official Images publish each architecture as soon as it's built
+bases_updated_recently() {
+	local image updated
+	for image in "$@"; do
+		updated="$(hub_tag "${image%%:*}" "${image#*:}" | jq -r '.last_updated | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601')"
+		((EPOCHSECONDS - updated < 12 * 3600)) && return 0
+	done
+	return 1
+}
+
 # Everything runs from main(), parsed before execution starts: this script checks out
 # another Git reference (and thus replaces itself on disk) while running, and bash
 # reads script files lazily.
@@ -169,7 +194,7 @@ main() {
 	# per-variant split carry the legacy all-variants fingerprint, so accept it too.
 	local version_no_prefix="${FRANKENPHP_LATEST_TAG#v}"
 	local major="${version_no_prefix%%.*}"
-	local rebuild_variants=() php_full php_minor os builder_tag existing
+	local rebuild_variants=() php_full php_minor os builder_tag existing missing
 	for variant_key in "${!VARIANT_FINGERPRINTS[@]}"; do
 		php_full="${variant_key%-*}"
 		php_minor="${php_full%.*}"
@@ -181,6 +206,16 @@ main() {
 		if [[ -n "${existing}" ]] &&
 			{ [[ "${existing}" == "${VARIANT_FINGERPRINTS["${variant_key}"]}" ]] || [[ "${existing}" == "${BASE_FINGERPRINT}" ]]; } &&
 			[[ "$(get_existing_version "${major}-builder-php${php_minor}-${os}")" == "${FRANKENPHP_LATEST_TAG}" ]]; then
+			continue
+		fi
+		# Wait for platforms that the published image has but the base images don't carry yet
+		missing="$(jq -cn \
+			--argjson published "$(get_published_platforms "${builder_tag}")" \
+			--argjson buildable "$(jq -c --arg k "${VARIANT_NAMES["${variant_key}"]}" '.[$k]' <<<"${variant_platforms}")" \
+			'$published - $buildable')"
+		# shellcheck disable=SC2086 # VARIANT_IMAGES holds a space-separated list
+		if [[ "${missing}" != "[]" ]] && bases_updated_recently ${VARIANT_IMAGES["${variant_key}"]}; then
+			echo "Deferring ${VARIANT_NAMES["${variant_key}"]}: its base images don't carry ${missing} yet" >&2
 			continue
 		fi
 		rebuild_variants+=("${VARIANT_NAMES["${variant_key}"]}")
